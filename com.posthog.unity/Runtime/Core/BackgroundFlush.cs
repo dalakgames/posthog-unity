@@ -63,12 +63,11 @@ namespace PostHogUnity
         {
             try
             {
-                // Check if paused due to errors
-                if (_pausedUntil.HasValue && DateTime.UtcNow < _pausedUntil.Value)
-                {
-                    PostHogLogger.Debug($"Queue paused until {_pausedUntil.Value}");
-                    return;
-                }
+                // Not held back by the retry pause of an earlier failure, which the coroutine
+                // keeps to: this may be the last chance to send before the app is killed, and a
+                // send cut off by the previous background fails (status 0) and pauses the queue
+                // for 5 s, so a player who leaves again within those seconds kept every event on
+                // the device. A failure here still sets the pause, for the coroutine.
 
                 // Process all batches
                 while (true)

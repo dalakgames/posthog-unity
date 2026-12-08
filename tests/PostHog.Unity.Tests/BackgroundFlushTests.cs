@@ -220,7 +220,7 @@ namespace PostHogUnity.Tests
         }
 
         [Fact]
-        public void WaitsBeforeRetryingAfterAServerError()
+        public void SendsDuringTheRetryPauseOfAnEarlierError()
         {
             _statusCode = 500;
             var queue = CreateQueue();
@@ -230,8 +230,8 @@ namespace PostHogUnity.Tests
             _statusCode = 200;
             Flush(queue);
 
-            Assert.Equal(2, queue.Count);
-            Assert.Single(_requestBodies);
+            Assert.Equal(0, queue.Count);
+            Assert.Equal(2, _requestBodies.Count);
         }
 
         [Fact]
