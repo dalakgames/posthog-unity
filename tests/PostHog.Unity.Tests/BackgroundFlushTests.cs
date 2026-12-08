@@ -150,6 +150,49 @@ namespace PostHogUnity.Tests
             }
         }
 
+        // A coroutine flush of the timer or the threshold, waiting for its answer when the app
+        // goes to the background: it holds _isFlushing and its batch until the app is back.
+        static List<string> StartCoroutineFlush(EventQueue queue)
+        {
+            typeof(EventQueue)
+                .GetField("_isFlushing", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                .SetValue(queue, true);
+            return queue.TakeBatch();
+        }
+
+        [Fact]
+        public void SendsWhileACoroutineFlushIsWaiting()
+        {
+            var queue = CreateQueue();
+            EnqueueEvents(queue, 2);
+            StartCoroutineFlush(queue);
+            var captured = EnqueueEvents(queue, 1);
+
+            Flush(queue);
+
+            Assert.Single(_requestBodies);
+            Assert.Equal(1, CountOf(_requestBodies[0], captured[0]));
+        }
+
+        [Fact]
+        public void LeavesTheCoroutinesBatchToIt()
+        {
+            var queue = CreateQueue();
+            EnqueueEvents(queue, 2);
+            var held = StartCoroutineFlush(queue);
+            EnqueueEvents(queue, 1);
+
+            Flush(queue);
+
+            Assert.Equal(2, queue.Count);
+            foreach (var uuid in held)
+            {
+                Assert.Equal(0, CountOf(_requestBodies[0], uuid));
+            }
+            queue.ReleaseBatch(held);
+            Assert.Equal(2, queue.TakeBatch().Count);
+        }
+
         [Fact]
         public void ReleasesTheFlushWhenItIsDone()
         {

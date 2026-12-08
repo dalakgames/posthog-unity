@@ -211,23 +211,19 @@ namespace PostHogUnity
                 yield break;
             }
 
+            var heldIds = new List<string>();
             try
             {
                 // Process all batches
                 while (true)
                 {
-                    var eventIds = _storage.GetEventIds();
-                    if (eventIds.Count == 0)
+                    // Dalak: not the ids the background flush is sending (BackgroundFlush.cs)
+                    ReleaseBatch(heldIds);
+                    heldIds = TakeBatch();
+                    var batchIds = heldIds;
+                    if (batchIds.Count == 0)
                     {
                         break;
-                    }
-
-                    // Create batch list without LINQ allocation
-                    int batchSize = Math.Min(eventIds.Count, _adjustedMaxBatchSize);
-                    var batchIds = new List<string>(batchSize);
-                    for (int i = 0; i < batchSize; i++)
-                    {
-                        batchIds.Add(eventIds[i]);
                     }
                     var events = LoadEvents(batchIds);
 
@@ -290,6 +286,7 @@ namespace PostHogUnity
             }
             finally
             {
+                ReleaseBatch(heldIds);
                 _isFlushing = false;
             }
         }

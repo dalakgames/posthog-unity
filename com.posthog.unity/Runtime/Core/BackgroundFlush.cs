@@ -73,70 +73,64 @@ namespace PostHogUnity
                 // Process all batches
                 while (true)
                 {
-                    // Enqueue adds to the list behind GetEventIds under the same lock
-                    List<string> batchIds;
-                    lock (_lock)
-                    {
-                        var eventIds = _storage.GetEventIds();
-                        int batchSize = Math.Min(eventIds.Count, _adjustedMaxBatchSize);
-                        batchIds = new List<string>(batchSize);
-                        for (int i = 0; i < batchSize; i++)
-                        {
-                            batchIds.Add(eventIds[i]);
-                        }
-                    }
-
+                    var batchIds = TakeBatch();
                     if (batchIds.Count == 0)
                     {
                         break;
                     }
-
-                    var events = LoadEvents(batchIds);
-
-                    if (events.Count == 0)
+                    try
                     {
-                        break;
-                    }
+                        var events = LoadEvents(batchIds);
 
-                    PostHogLogger.Debug($"Flushing batch of {events.Count} events");
-
-                    var payload = new BatchPayload(_config.ApiKey, events);
-                    bool success = _networkClient.SendBatchBlocking(payload, out int statusCode);
-
-                    if (success)
-                    {
-                        // Delete successfully sent events
-                        foreach (var id in batchIds)
+                        if (events.Count == 0)
                         {
-                            _storage.DeleteEvent(id);
+                            break;
                         }
 
-                        _retryCount = 0;
-                        _pausedUntil = null;
-                        PostHogLogger.Debug($"Successfully sent {events.Count} events");
-                    }
-                    else
-                    {
-                        if (ShouldDeleteEventsOnError(statusCode))
+                        PostHogLogger.Debug($"Flushing batch of {events.Count} events");
+
+                        var payload = new BatchPayload(_config.ApiKey, events);
+                        bool success = _networkClient.SendBatchBlocking(payload, out int statusCode);
+
+                        if (success)
                         {
-                            // Delete events on non-retryable errors
+                            // Delete successfully sent events
                             foreach (var id in batchIds)
                             {
                                 _storage.DeleteEvent(id);
                             }
+
+                            _retryCount = 0;
+                            _pausedUntil = null;
+                            PostHogLogger.Debug($"Successfully sent {events.Count} events");
                         }
                         else
                         {
-                            // Pause for retry
-                            _retryCount++;
-                            int delay = Math.Min(
-                                _retryCount * RetryDelaySeconds,
-                                MaxRetryDelaySeconds
-                            );
-                            _pausedUntil = DateTime.UtcNow.AddSeconds(delay);
-                            PostHogLogger.Warning($"Flush failed, retrying in {delay}s");
+                            if (ShouldDeleteEventsOnError(statusCode))
+                            {
+                                // Delete events on non-retryable errors
+                                foreach (var id in batchIds)
+                                {
+                                    _storage.DeleteEvent(id);
+                                }
+                            }
+                            else
+                            {
+                                // Pause for retry
+                                _retryCount++;
+                                int delay = Math.Min(
+                                    _retryCount * RetryDelaySeconds,
+                                    MaxRetryDelaySeconds
+                                );
+                                _pausedUntil = DateTime.UtcNow.AddSeconds(delay);
+                                PostHogLogger.Warning($"Flush failed, retrying in {delay}s");
+                            }
+                            break;
                         }
-                        break;
+                    }
+                    finally
+                    {
+                        ReleaseBatch(batchIds);
                     }
                 }
             }
@@ -151,15 +145,27 @@ namespace PostHogUnity
             }
         }
 
+        // The background flush has a flag of its own, not the coroutine's _isFlushing: a coroutine
+        // flush of the timer or the batch threshold that is waiting for its answer when the app
+        // goes to the background stops with the player loop and keeps _isFlushing set until the
+        // app is in the foreground again, so sharing it would leave every event captured on the
+        // way to the background (Application Backgrounded, a game's last events) on the device,
+        // and lost if the app is killed there.
+        bool _isFlushingOnWorker;
+
+        // The ids of the batches being sent, by either flush. Each takes only ids not in here, so
+        // the two never send an event twice (the server stores a resend as a second row).
+        readonly HashSet<string> _inFlight = new HashSet<string>();
+
         internal bool TryBeginFlush()
         {
             lock (_lock)
             {
-                if (_isFlushing)
+                if (_isFlushingOnWorker)
                 {
                     return false;
                 }
-                _isFlushing = true;
+                _isFlushingOnWorker = true;
                 return true;
             }
         }
@@ -168,7 +174,41 @@ namespace PostHogUnity
         {
             lock (_lock)
             {
-                _isFlushing = false;
+                _isFlushingOnWorker = false;
+            }
+        }
+
+        // The next batch: the oldest events no flush is sending, marked as being sent.
+        // Enqueue adds to the list behind GetEventIds under the same lock.
+        internal List<string> TakeBatch()
+        {
+            lock (_lock)
+            {
+                var eventIds = _storage.GetEventIds();
+                var batchIds = new List<string>(Math.Min(eventIds.Count, _adjustedMaxBatchSize));
+                for (int i = 0; i < eventIds.Count && batchIds.Count < _adjustedMaxBatchSize; i++)
+                {
+                    if (_inFlight.Contains(eventIds[i]) == false)
+                    {
+                        batchIds.Add(eventIds[i]);
+                    }
+                }
+                foreach (var id in batchIds)
+                {
+                    _inFlight.Add(id);
+                }
+                return batchIds;
+            }
+        }
+
+        internal void ReleaseBatch(List<string> batchIds)
+        {
+            lock (_lock)
+            {
+                foreach (var id in batchIds)
+                {
+                    _inFlight.Remove(id);
+                }
             }
         }
     }
