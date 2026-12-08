@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using UnityEngine;
 
@@ -31,10 +32,61 @@ namespace PostHogUnity.SessionReplay
         readonly List<RREvent> _pendingTouchEvents = new();
         readonly object _touchLock = new();
 
+        // Screenshots are encoded on a worker thread and enqueued here on the main thread.
+        readonly ConcurrentQueue<Action> _encodedScreenshots = new();
+
+        // The project's setting (null until known: nothing is recorded before it is) and the
+        // session it was last decided for.
+        ReplaySettings _settings;
+        Func<string, object> _getFlag;
+        string _decidedSessionId;
+
         /// <summary>
         /// Whether session replay is currently active.
         /// </summary>
         public bool IsActive => _isRunning && !_isPaused;
+
+        /// <summary>
+        /// Whether this session is being recorded, also while the app is in the background.
+        /// </summary>
+        public bool IsRecording => _isRunning;
+
+        /// <summary>
+        /// Applies the project's setting: records the session if the project records, the
+        /// session is in its sample and its linked flag allows it; stops otherwise. Decided again
+        /// for each new session.
+        /// </summary>
+        public void ApplySettings(ReplaySettings settings, Func<string, object> getFlag)
+        {
+            _settings = settings;
+            _getFlag = getFlag;
+            _replayQueue.MinimumDurationMs = settings?.MinimumDurationMs ?? 0;
+            Decide();
+        }
+
+        void Decide()
+        {
+            if (_settings == null)
+                return;
+
+            var sessionId = _getSessionId();
+            _decidedSessionId = sessionId;
+            bool record =
+                _settings.Enabled
+                && _settings.Samples(sessionId)
+                && _settings.LinkedFlagAllows(_getFlag);
+
+            if (record)
+            {
+                Start();
+            }
+            else if (_isRunning)
+            {
+                Stop();
+                Clear();
+            }
+            PostHogLogger.Debug($"Session replay for session {sessionId}: {(record ? "recording" : "not recording")}");
+        }
 
         /// <summary>
         /// Initializes the session replay integration.
@@ -129,7 +181,8 @@ namespace PostHogUnity.SessionReplay
             _isPaused = true;
             _consoleLogCapture?.Pause();
             _networkTelemetry?.Pause();
-            _replayQueue.Flush();
+            DrainEncodedScreenshots();
+            BackgroundTask.Run(_replayQueue.FlushOnBackground);
 
             PostHogLogger.Debug("Session replay paused");
         }
@@ -296,7 +349,9 @@ namespace PostHogUnity.SessionReplay
 
             _screenshotCapture.CaptureScreenshotAsync(result =>
             {
-                OnScreenshotCaptured(result, touchEvents, networkSamples, logs, screenName);
+                _encodedScreenshots.Enqueue(
+                    () => OnScreenshotCaptured(result, touchEvents, networkSamples, logs, screenName)
+                );
             });
         }
 
@@ -373,10 +428,32 @@ namespace PostHogUnity.SessionReplay
 
         void Update()
         {
+            DrainEncodedScreenshots();
+
+            if (_settings != null && _getSessionId() != _decidedSessionId)
+            {
+                if (_isRunning && _getSessionId() != _lastSessionId)
+                {
+                    OnSessionRotated();
+                }
+                Decide();
+            }
+
             if (!IsActive)
                 return;
 
             TrackInput();
+        }
+
+        void DrainEncodedScreenshots()
+        {
+            while (_encodedScreenshots.TryDequeue(out var enqueue))
+            {
+                if (_isRunning)
+                {
+                    enqueue();
+                }
+            }
         }
 
         void TrackInput()

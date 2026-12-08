@@ -1,18 +1,22 @@
 using System;
+using System.Threading.Tasks;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace PostHogUnity.SessionReplay
 {
     /// <summary>
     /// Captures and encodes screenshots for session replay with frame sampling.
-    /// Uses AsyncGPUReadback to avoid blocking the main thread during capture.
+    /// The main thread only copies the screen and scales and flips it on the GPU; the readback is
+    /// asynchronous, and the JPEG and base64 encoding run on a worker thread, so a capture costs
+    /// the frame no CPU pass over the pixels.
     /// </summary>
     class ScreenshotCapture
     {
         readonly PostHogSessionReplayConfig _config;
         float _lastCaptureTime;
-        bool _isCapturing;
+        volatile bool _isCapturing;
 
         // Reusable render textures to avoid allocations
         RenderTexture _fullRT;
@@ -44,7 +48,8 @@ namespace PostHogUnity.SessionReplay
         /// Captures a screenshot asynchronously using AsyncGPUReadback.
         /// Requires AsyncGPUReadback support (checked at session replay start).
         /// </summary>
-        /// <param name="onComplete">Callback with the screenshot result, or null if capture failed.</param>
+        /// <param name="onComplete">Callback with the screenshot result, or null if capture failed.
+        /// Called on a worker thread: it must not touch Unity objects.</param>
         public void CaptureScreenshotAsync(Action<ScreenshotResult> onComplete)
         {
             if (!CanCapture())
@@ -71,7 +76,9 @@ namespace PostHogUnity.SessionReplay
 
                 EnsureRenderTextures(screenWidth, screenHeight, scaledWidth, scaledHeight);
                 ScreenCapture.CaptureScreenshotIntoRenderTexture(_fullRT);
-                Graphics.Blit(_fullRT, _scaledRT);
+                // Scale and flip in one pass: a render texture's origin is bottom-left, an
+                // image's top-left.
+                Graphics.Blit(_fullRT, _scaledRT, new Vector2(1f, -1f), new Vector2(0f, 1f));
 
                 AsyncGPUReadback.Request(
                     _scaledRT,
@@ -166,72 +173,62 @@ namespace PostHogUnity.SessionReplay
             Action<ScreenshotResult> onComplete
         )
         {
-            _isCapturing = false;
-
             if (request.hasError)
             {
+                _isCapturing = false;
                 PostHogLogger.Error("AsyncGPUReadback error during screenshot capture");
                 onComplete?.Invoke(null);
                 return;
             }
 
+            byte[] pixels;
             try
             {
-                var data = request.GetData<byte>();
-
-                var texture = new Texture2D(scaledWidth, scaledHeight, TextureFormat.RGBA32, false);
-                texture.LoadRawTextureData(data);
-                texture.Apply();
-
-                // Unity's RenderTexture origin is bottom-left, but images expect top-left
-                FlipTextureVertically(texture);
-
-                byte[] jpegBytes = texture.EncodeToJPG(quality);
-                UnityEngine.Object.Destroy(texture);
-
-                string base64 = Convert.ToBase64String(jpegBytes);
-                string dataUrl = $"data:image/jpeg;base64,{base64}";
-
-                var result = new ScreenshotResult
-                {
-                    Base64Data = dataUrl,
-                    Width = scaledWidth,
-                    Height = scaledHeight,
-                    OriginalWidth = screenWidth,
-                    OriginalHeight = screenHeight,
-                    Timestamp = timestamp,
-                };
-
-                onComplete?.Invoke(result);
+                // The readback's buffer is valid only inside this callback.
+                pixels = request.GetData<byte>().ToArray();
             }
             catch (Exception ex)
             {
-                PostHogLogger.Error("Failed to process screenshot readback", ex);
+                _isCapturing = false;
+                PostHogLogger.Error("Failed to read the screenshot readback", ex);
                 onComplete?.Invoke(null);
+                return;
             }
-        }
 
-        void FlipTextureVertically(Texture2D texture)
-        {
-            var pixels = texture.GetPixels();
-            int width = texture.width;
-            int height = texture.height;
-
-            for (int y = 0; y < height / 2; y++)
+            Task.Run(() =>
             {
-                int topRowStart = y * width;
-                int bottomRowStart = (height - 1 - y) * width;
-
-                for (int x = 0; x < width; x++)
+                ScreenshotResult result = null;
+                try
                 {
-                    var temp = pixels[topRowStart + x];
-                    pixels[topRowStart + x] = pixels[bottomRowStart + x];
-                    pixels[bottomRowStart + x] = temp;
+                    // Thread safe, unlike Texture2D.EncodeToJPG.
+                    byte[] jpegBytes = ImageConversion.EncodeArrayToJPG(
+                        pixels,
+                        GraphicsFormat.R8G8B8A8_UNorm,
+                        (uint)scaledWidth,
+                        (uint)scaledHeight,
+                        0,
+                        quality
+                    );
+                    result = new ScreenshotResult
+                    {
+                        Base64Data = "data:image/jpeg;base64," + Convert.ToBase64String(jpegBytes),
+                        Width = scaledWidth,
+                        Height = scaledHeight,
+                        OriginalWidth = screenWidth,
+                        OriginalHeight = screenHeight,
+                        Timestamp = timestamp,
+                    };
                 }
-            }
-
-            texture.SetPixels(pixels);
-            texture.Apply();
+                catch (Exception ex)
+                {
+                    PostHogLogger.Error("Failed to encode the screenshot", ex);
+                }
+                finally
+                {
+                    _isCapturing = false;
+                }
+                onComplete?.Invoke(result);
+            });
         }
 
         /// <summary>

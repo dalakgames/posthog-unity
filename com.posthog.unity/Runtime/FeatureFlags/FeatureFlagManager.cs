@@ -32,6 +32,11 @@ namespace PostHogUnity
         /// </summary>
         public event Action OnFeatureFlagsLoaded;
 
+        /// <summary>
+        /// Raised with the project's session replay setting from each /flags answer that has it.
+        /// </summary>
+        internal event Action<SessionReplay.ReplaySettings> OnReplaySettingsLoaded;
+
         public FeatureFlagManager(
             PostHogConfig config,
             IStorageProvider storage,
@@ -139,6 +144,7 @@ namespace PostHogUnity
 
         void OnFetchComplete(string json, int statusCode, Action onComplete)
         {
+            SessionReplay.ReplaySettings replaySettings = null;
             if (!string.IsNullOrEmpty(json))
             {
                 try
@@ -148,6 +154,7 @@ namespace PostHogUnity
                     {
                         var response = FeatureFlagsResponse.FromDictionary(dict);
                         _flagCache.Update(response);
+                        replaySettings = SessionReplay.ReplaySettings.FromFlagsResponse(dict);
 
                         var flagCount = response.FeatureFlags?.Count ?? 0;
                         PostHogLogger.Debug($"Loaded {flagCount} feature flags from server");
@@ -183,6 +190,19 @@ namespace PostHogUnity
                 catch (Exception ex)
                 {
                     PostHogLogger.Error("Error in feature flag callback", ex);
+                }
+            }
+
+            // After the flags are cached, so a linked flag reads its new value.
+            if (replaySettings != null)
+            {
+                try
+                {
+                    OnReplaySettingsLoaded?.Invoke(replaySettings);
+                }
+                catch (Exception ex)
+                {
+                    PostHogLogger.Error("Error applying the session replay settings", ex);
                 }
             }
 

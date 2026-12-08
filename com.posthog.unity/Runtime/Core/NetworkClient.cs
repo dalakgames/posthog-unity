@@ -285,7 +285,8 @@ namespace PostHogUnity
         )
         {
             var normalizedHost = host.TrimEnd('/');
-            var url = $"{normalizedHost}/flags/?v={FeatureFlagsResponse.CurrentVersion}";
+            // config=true: the answer also carries the project's settings, session replay's among them.
+            var url = $"{normalizedHost}/flags/?v={FeatureFlagsResponse.CurrentVersion}&config=true";
 
             var body = new Dictionary<string, object>
             {

@@ -3,7 +3,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Net.Http;
 using System.Text;
+using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -29,6 +31,28 @@ namespace PostHogUnity.SessionReplay
         MonoBehaviour _coroutineRunner;
         DateTime? _pausedUntil;
         int _retryCount;
+
+        // The events of a batch being sent: the coroutine flush and the background flush each
+        // take only events not in it, so no event is sent twice.
+        readonly HashSet<string> _inFlight = new();
+
+        // Frames are held on the device until the session has recorded the project's minimum
+        // duration: a shorter session is never sent. Once reached, the session is released.
+        long _heldSinceMs = -1;
+        long _lastEnqueuedMs;
+        bool _released;
+
+        /// <summary>The project's minimum session duration; 0 sends at once.</summary>
+        public long MinimumDurationMs { get; set; }
+
+        // Tests replace the clock and the blocking sender.
+        internal Func<long> NowMs = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        internal Func<byte[], int> SendBlocking;
+
+        static readonly HttpClient BlockingHttpClient = new HttpClient
+        {
+            Timeout = TimeSpan.FromSeconds(TimeoutSeconds),
+        };
 
         const int TimeoutSeconds = 30;
         const int RetryDelaySeconds = 5;
@@ -97,7 +121,12 @@ namespace PostHogUnity.SessionReplay
 
             lock (_lock)
             {
-                if (_queue.Count >= _config.MaxQueueSize)
+                var now = NowMs();
+                if (_heldSinceMs < 0)
+                    _heldSinceMs = now;
+                _lastEnqueuedMs = now;
+
+                if (_queue.Count >= _config.MaxQueueSize && !_inFlight.Contains(_queue[0].Uuid))
                 {
                     _queue.RemoveAt(0);
                     PostHogLogger.Warning(
@@ -151,14 +180,151 @@ namespace PostHogUnity.SessionReplay
             lock (_lock)
             {
                 _queue.Clear();
+                _heldSinceMs = -1;
+                _released = false;
                 PostHogLogger.Debug("Replay queue cleared");
+            }
+        }
+
+        /// <summary>
+        /// Whether the session's frames are still held because it is shorter than the minimum.
+        /// </summary>
+        internal bool IsHeld
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    if (_released || MinimumDurationMs <= 0)
+                        return false;
+                    if (_heldSinceMs >= 0 && _lastEnqueuedMs - _heldSinceMs >= MinimumDurationMs)
+                        _released = true;
+                    return !_released;
+                }
+            }
+        }
+
+        // Takes up to MaxBatchSize events not being sent by the other flush, and marks them.
+        internal List<SnapshotEvent> TakeBatch()
+        {
+            lock (_lock)
+            {
+                var batch = new List<SnapshotEvent>();
+                foreach (var evt in _queue)
+                {
+                    if (_inFlight.Contains(evt.Uuid))
+                        continue;
+                    batch.Add(evt);
+                    if (batch.Count >= MaxBatchSize)
+                        break;
+                }
+                foreach (var evt in batch)
+                    _inFlight.Add(evt.Uuid);
+                return batch;
+            }
+        }
+
+        void EndBatch(List<SnapshotEvent> batch, bool remove)
+        {
+            lock (_lock)
+            {
+                var ids = new HashSet<string>();
+                foreach (var evt in batch)
+                {
+                    _inFlight.Remove(evt.Uuid);
+                    ids.Add(evt.Uuid);
+                }
+                if (remove)
+                    _queue.RemoveAll(evt => ids.Contains(evt.Uuid));
+            }
+        }
+
+        /// <summary>
+        /// Sends the queue from a worker thread when the app goes to the background: a
+        /// coroutine would wait for the player loop, which stops there, and the last frames of a
+        /// player who never comes back would be lost. Ignores the retry pause, as the event
+        /// queue's background flush does. A session still under the minimum stays held.
+        /// </summary>
+        public Task FlushOnBackground()
+        {
+            if (!_isRunning || IsHeld)
+                return Task.CompletedTask;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            Flush();
+            return Task.CompletedTask;
+#else
+            return Task.Run(FlushBlocking);
+#endif
+        }
+
+        internal void FlushBlocking()
+        {
+            while (true)
+            {
+                var batch = TakeBatch();
+                if (batch.Count == 0)
+                    return;
+
+                bool sent = false;
+                bool drop = false;
+                try
+                {
+                    int status = (SendBlocking ?? SendHttpBlocking)(Payload(batch));
+                    sent = status >= 200 && status < 300;
+                    drop = !sent && ShouldDeleteEventsOnError(status);
+                }
+                catch (Exception ex)
+                {
+                    PostHogLogger.Warning($"Replay background flush failed: {ex.Message}");
+                }
+                finally
+                {
+                    EndBatch(batch, sent || drop);
+                }
+
+                if (!sent)
+                    return;
+                PostHogLogger.Debug($"Replay background flush sent {batch.Count} events");
+            }
+        }
+
+        byte[] Payload(List<SnapshotEvent> events)
+        {
+            var batchList = new List<Dictionary<string, object>>();
+            foreach (var evt in events)
+            {
+                batchList.Add(evt.ToDictionary(_apiKey));
+            }
+            return CompressGzip(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(batchList)));
+        }
+
+        int SendHttpBlocking(byte[] gzippedBody)
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, $"{_host}/s/");
+                request.Content = new ByteArrayContent(gzippedBody);
+                request.Content.Headers.TryAddWithoutValidation("Content-Type", "application/json");
+                request.Content.Headers.TryAddWithoutValidation("Content-Encoding", "gzip");
+                request.Headers.TryAddWithoutValidation("Accept", "application/json");
+                using var response = BlockingHttpClient
+                    .SendAsync(request)
+                    .ConfigureAwait(false)
+                    .GetAwaiter()
+                    .GetResult();
+                return (int)response.StatusCode;
+            }
+            catch (Exception ex)
+            {
+                PostHogLogger.Warning($"Replay batch send failed: {ex.Message} (status: 0)");
+                return 0;
             }
         }
 
         void FlushIfOverThreshold()
         {
             int count = Count;
-            if (count >= _config.FlushAt)
+            if (count >= _config.FlushAt && !IsHeld)
             {
                 PostHogLogger.Debug(
                     $"Replay queue at threshold ({count}/{_config.FlushAt}), triggering flush"
@@ -191,7 +357,7 @@ namespace PostHogUnity.SessionReplay
             {
                 yield return new WaitForSeconds(_config.FlushIntervalSeconds);
 
-                if (_isRunning && Count > 0)
+                if (_isRunning && Count > 0 && !IsHeld)
                 {
                     PostHogLogger.Debug("Replay flush timer triggered");
                     yield return FlushCoroutine();
@@ -229,16 +395,10 @@ namespace PostHogUnity.SessionReplay
             {
                 while (true)
                 {
-                    List<SnapshotEvent> batch;
-                    lock (_lock)
-                    {
-                        if (_queue.Count == 0)
-                            break;
+                    if (IsHeld)
+                        break;
 
-                        int batchSize = Math.Min(_queue.Count, MaxBatchSize);
-                        batch = new List<SnapshotEvent>(_queue.GetRange(0, batchSize));
-                    }
-
+                    var batch = TakeBatch();
                     if (batch.Count == 0)
                         break;
 
@@ -247,43 +407,31 @@ namespace PostHogUnity.SessionReplay
                     bool success = false;
                     int statusCode = 0;
 
-                    yield return SendBatch(
-                        batch,
-                        (result, code) =>
-                        {
-                            success = result;
-                            statusCode = code;
-                        }
-                    );
+                    try
+                    {
+                        yield return SendBatch(
+                            batch,
+                            (result, code) =>
+                            {
+                                success = result;
+                                statusCode = code;
+                            }
+                        );
+                    }
+                    finally
+                    {
+                        EndBatch(batch, success || (!success && ShouldDeleteEventsOnError(statusCode)));
+                    }
 
                     if (success)
                     {
-                        lock (_lock)
-                        {
-                            for (int i = 0; i < batch.Count && _queue.Count > 0; i++)
-                            {
-                                _queue.RemoveAt(0);
-                            }
-                        }
-
                         _retryCount = 0;
                         _pausedUntil = null;
                         PostHogLogger.Debug($"Successfully sent {batch.Count} replay events");
                     }
                     else
                     {
-                        bool shouldDelete = ShouldDeleteEventsOnError(statusCode);
-                        if (shouldDelete)
-                        {
-                            lock (_lock)
-                            {
-                                for (int i = 0; i < batch.Count && _queue.Count > 0; i++)
-                                {
-                                    _queue.RemoveAt(0);
-                                }
-                            }
-                        }
-                        else
+                        if (!ShouldDeleteEventsOnError(statusCode))
                         {
                             // Pause for retry
                             _retryCount++;
@@ -371,7 +519,7 @@ namespace PostHogUnity.SessionReplay
             }
         }
 
-        byte[] CompressGzip(byte[] data)
+        static byte[] CompressGzip(byte[] data)
         {
             using var output = new MemoryStream();
             using (var gzip = new GZipStream(output, CompressionMode.Compress))
@@ -381,7 +529,7 @@ namespace PostHogUnity.SessionReplay
             return output.ToArray();
         }
 
-        bool ShouldDeleteEventsOnError(int statusCode)
+        static bool ShouldDeleteEventsOnError(int statusCode)
         {
             // Retry on network errors (0) and redirects (3xx)
             if (statusCode == 0 || (statusCode >= 300 && statusCode < 400))

@@ -49,7 +49,7 @@ namespace PostHogUnity
                 return;
             }
 
-            Task.Run(FlushBlocking);
+            BackgroundTask.Run(() => Task.Run(FlushBlocking));
 #endif
         }
 

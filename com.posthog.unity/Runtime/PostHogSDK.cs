@@ -33,6 +33,7 @@ namespace PostHogUnity
         FeatureFlagManager _featureFlagManager;
         ExceptionManager _exceptionManager;
         SessionReplayIntegration _sessionReplayIntegration;
+        ReplaySettings _replaySettings;
         Dictionary<string, object> _superProperties;
         bool _optedOut;
 
@@ -233,9 +234,29 @@ namespace PostHogUnity
                 () => _identityManager.DistinctId,
                 OnSessionReplayRotate
             );
-            _sessionReplayIntegration.Start();
+
+            // Recording waits for the project's setting: the one cached at the last launch now,
+            // then each fresh one from /flags. A first launch records once /flags has answered.
+            _replaySettings = ReplaySettings.FromJson(_storage.LoadState(ReplaySettings.StorageKey));
+            if (_replaySettings != null)
+            {
+                ApplyReplaySettings();
+            }
+            _featureFlagManager.OnReplaySettingsLoaded += settings =>
+            {
+                _replaySettings = settings;
+                _storage.SaveState(ReplaySettings.StorageKey, settings.ToJson());
+                ApplyReplaySettings();
+            };
 
             PostHogLogger.Info("Session replay initialized");
+        }
+
+        void ApplyReplaySettings()
+        {
+            if (_optedOut)
+                return;
+            _sessionReplayIntegration?.ApplySettings(_replaySettings, _featureFlagManager.GetFlag);
         }
 
         void OnSessionReplayRotate()
@@ -841,6 +862,8 @@ namespace PostHogUnity
                 return;
             _instance._optedOut = true;
             _instance._eventQueue.Clear();
+            // Without a setting it decides nothing more, so no new session starts it again.
+            _instance._sessionReplayIntegration?.ApplySettings(null, null);
             _instance._sessionReplayIntegration?.Stop();
             _instance._sessionReplayIntegration?.Clear();
             PostHogLogger.Info("Opted out of tracking");
@@ -854,9 +877,9 @@ namespace PostHogUnity
             if (!EnsureInitialized())
                 return;
             _instance._optedOut = false;
-            if (_instance._config.SessionReplay)
+            if (_instance._config.SessionReplay && _instance._replaySettings != null)
             {
-                _instance._sessionReplayIntegration?.Start();
+                _instance.ApplyReplaySettings();
             }
             PostHogLogger.Info("Opted in to tracking");
         }
@@ -1070,6 +1093,21 @@ namespace PostHogUnity
                 if (!EnsureInitialized())
                     return false;
                 return _instance._sessionReplayIntegration?.IsActive ?? false;
+            }
+        }
+
+        /// <summary>
+        /// Returns true if this session is being recorded, also while the app is in the
+        /// background (when <see cref="IsSessionReplayActive"/> reads false: replay pauses
+        /// before a game's own pause handler runs).
+        /// </summary>
+        public static bool IsSessionReplayRecording
+        {
+            get
+            {
+                if (!EnsureInitialized())
+                    return false;
+                return _instance._sessionReplayIntegration?.IsRecording ?? false;
             }
         }
 
