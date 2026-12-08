@@ -37,7 +37,7 @@ namespace PostHogUnity
 
             if (!TryBeginFlush())
             {
-                PostHogLogger.Debug("Already flushing, skipping");
+                PostHogLogger.Debug("Background flush running, it sends these events too");
                 return;
             }
 
@@ -61,6 +61,7 @@ namespace PostHogUnity
         /// </summary>
         internal void FlushBlocking()
         {
+            bool ended = false;
             try
             {
                 // Not held back by the retry pause of an earlier failure, which the coroutine
@@ -75,7 +76,12 @@ namespace PostHogUnity
                     var batchIds = TakeBatch();
                     if (batchIds.Count == 0)
                     {
-                        break;
+                        if (TryEndFlush())
+                        {
+                            ended = true;
+                            return;
+                        }
+                        continue;
                     }
                     try
                     {
@@ -140,7 +146,10 @@ namespace PostHogUnity
             }
             finally
             {
-                EndFlush();
+                if (ended == false)
+                {
+                    EndFlush();
+                }
             }
         }
 
@@ -156,15 +165,39 @@ namespace PostHogUnity
         // the two never send an event twice (the server stores a resend as a second row).
         readonly HashSet<string> _inFlight = new HashSet<string>();
 
+        // A background flush asked for while one runs: the running one goes round once more
+        // before it stops, because what was asked to be sent may have been captured after its
+        // last look at the queue (a game's event on the pause, after PostHog's own).
+        bool _flushAgain;
+
         internal bool TryBeginFlush()
         {
             lock (_lock)
             {
                 if (_isFlushingOnWorker)
                 {
+                    _flushAgain = true;
                     return false;
                 }
                 _isFlushingOnWorker = true;
+                _flushAgain = false;
+                return true;
+            }
+        }
+
+        // Stops the flush when the queue was empty and nothing asked for another round since
+        // it began this one; the check and the stop are one step, so a request cannot fall
+        // between them.
+        bool TryEndFlush()
+        {
+            lock (_lock)
+            {
+                if (_flushAgain)
+                {
+                    _flushAgain = false;
+                    return false;
+                }
+                _isFlushingOnWorker = false;
                 return true;
             }
         }

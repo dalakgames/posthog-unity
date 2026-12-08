@@ -822,6 +822,17 @@ namespace PostHogUnity
         }
 
         /// <summary>
+        /// Dalak: sends the queue now on a worker thread, as on the app's own background
+        /// (BackgroundFlush.cs). For an event captured while the app goes to the background.
+        /// </summary>
+        public static void FlushOnBackground()
+        {
+            if (!EnsureInitialized())
+                return;
+            _instance._eventQueue.FlushOnBackground();
+        }
+
+        /// <summary>
         /// Opts out of tracking. No events will be captured.
         /// </summary>
         public static void OptOut()

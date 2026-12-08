@@ -134,6 +134,12 @@ namespace PostHogUnity
         public static void Flush() => PostHogSDK.Flush();
 
         /// <summary>
+        /// Dalak: sends the queue now on a worker thread, as on the app's own background.
+        /// For an event captured while the app goes to the background.
+        /// </summary>
+        public static void FlushOnBackground() => PostHogSDK.FlushOnBackground();
+
+        /// <summary>
         /// Opts out of tracking. No events will be captured.
         /// </summary>
         public static void OptOut() => PostHogSDK.OptOut();

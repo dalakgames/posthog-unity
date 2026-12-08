@@ -160,12 +160,15 @@ namespace PostHogUnity
         {
             PostHogLogger.Debug("Application backgrounded");
             _wasBackgrounded = true;
-            _onBackground?.Invoke();
 
+            // Dalak: captured before the background flush starts (BackgroundFlush.cs), so it is
+            // in the queue that flush sends.
             if (_config.CaptureApplicationLifecycleEvents)
             {
                 CaptureApplicationBackgrounded();
             }
+
+            _onBackground?.Invoke();
         }
 
         void CheckVersionChanges()
