@@ -77,13 +77,68 @@ iPhone.
 | `tests/PostHog.Unity.Tests/BackgroundFlushTests.cs` | its tests |
 
 **What it does not cover.** An app killed within about a second of going to the background (3 of
-3 delivered at 2 s, 1 of 3 at 0.3 s on Android; the rest arrive at the next launch). On iOS a
-background task around the flush would cover it.
+3 delivered at 2 s, 1 of 3 at 0.3 s on Android; the rest arrive at the next launch). On iOS the
+background task of change 3 covers it.
 
 **Dropping it.** With change 1; `FlushOnBackground` is called by the Dolap SDK, so that call goes
 with it.
 
-### 3. The version
+### 3. Session replay follows the project's setting and keeps a session's end
+
+**The fault.** PostHog's Unity replay recorded whenever the app turned it on: it asked `/flags`
+without `config=true`, so it never learned the project's "Record user sessions", sample rate or
+minimum duration, and it started at the end of `Setup`, before any answer. Its frames waited in
+memory for a coroutine flush, which stops with the player loop when the app goes to the
+background, so the last seconds of a session, the ones that show why a player left, were lost
+when the app was not resumed. Each screenshot was a new `Texture2D`, flipped through
+`GetPixels()` and JPEG-encoded on the main thread.
+
+**How it shows.** A recording that ends 10 s or more before the player left, or no recording of a
+session killed soon after Home; recordings of a project whose replay is off; a frame hitch every
+second (the worst frame 107 ms against 62 ms without replay on a Samsung A13, 8 Dec 2026).
+
+**The change.**
+- `/flags` is asked with `config=true`; `ReplaySettings` reads `sessionRecording` (`false`, or the
+  sample rate as a string or a number, the minimum duration, the linked flag) and keeps it in
+  storage. Replay starts only once a setting is known, the cached one at launch or a fresh one,
+  and is decided again for each new session and each fresh answer. The sample is decided from the
+  session id (FNV-1a), so a session keeps its answer across restarts.
+- `ReplayQueue` holds a session's frames until it has recorded the minimum duration: a shorter
+  session is never sent.
+- On background, the replay queue is sent from a worker thread (`FlushOnBackground`, mirroring its
+  `FlushCoroutine`), sharing an in-flight set with the coroutine so no frame is sent twice. On iOS
+  both background flushes run inside a background task (`BackgroundTask.cs`,
+  `Plugins/iOS/PostHogBackgroundTask.mm`).
+- The screenshot is scaled and flipped in one `Graphics.Blit`; the readback's bytes are
+  JPEG-encoded (`ImageConversion.EncodeArrayToJPG`) and base64-encoded on a worker thread, and the
+  result is enqueued on the main thread in `Update`.
+- `PostHogSDK.IsSessionReplayRecording` is true while a session is recorded, also in the
+  background (`IsSessionReplayActive` reads false once replay pauses, which is before a game's own
+  pause handler runs).
+
+| File | What |
+|---|---|
+| `com.posthog.unity/Runtime/SessionReplay/ReplaySettings.cs` | the setting, sampling, linked flag, cache |
+| `com.posthog.unity/Runtime/SessionReplay/ReplayQueue.cs` | the hold, the in-flight set, the background flush |
+| `com.posthog.unity/Runtime/SessionReplay/SessionReplayIntegration.cs` | `ApplySettings`, the per-session decision, the encoded-screenshot queue |
+| `com.posthog.unity/Runtime/SessionReplay/ScreenshotCapture.cs` | the GPU flip, encoding off the main thread |
+| `com.posthog.unity/Runtime/Core/NetworkClient.cs`, `com.posthog.unity/Runtime/FeatureFlags/FeatureFlagManager.cs` | `config=true`, `OnReplaySettingsLoaded` |
+| `com.posthog.unity/Runtime/Core/BackgroundTask.cs`, `com.posthog.unity/Runtime/Plugins/iOS/PostHogBackgroundTask.mm`, `com.posthog.unity/Runtime/Core/BackgroundFlush.cs` | the iOS background task |
+| `com.posthog.unity/Runtime/PostHogSDK.cs` | replay waits for the setting; `IsSessionReplayRecording` |
+| `tests/PostHog.Unity.Tests/SessionReplaySettingsTests.cs` | its tests |
+
+**Measured (8 Dec 2026, the Dolap test app at 0.45 scale, quality 50, a send every 6 events).**
+Android, killed 0.3, 1 and 2 s after Home: every leave's recording ends 1.2 to 2.0 s before it
+(one capture interval). iPhone, killed from the app switcher 3 to 30 s after: within 1 s. Turning
+replay off in the project stops it at the next cold start, without a build.
+
+**What it does not cover.** Frames still on the device when the app is killed are lost: an app
+sends every `FlushAt` events, so a lower `FlushAt` loses less. Triggers set in a project
+(`session_recording_trigger_groups`) are not read.
+
+**Dropping it.** The Dolap SDK reads `IsSessionReplayRecording`; that call goes with it.
+
+### 4. The version
 
 `com.posthog.unity/package.json` and `com.posthog.unity/Runtime/Utilities/SdkInfo.Generated.cs`
 carry the `-dalak.N` version.
@@ -92,7 +147,8 @@ carry the `-dalak.N` version.
 
 1. `git fetch upstream --tags`, then `git checkout -b dalak/vNEW vNEW`.
 2. `git cherry-pick` the commits of the previous `dalak/` branch (`git log vOLD..dalak/vOLD`).
-3. `FlushBlocking` mirrors PostHog's `EventQueue.FlushCoroutine`: read that method in the new
-   release and carry over whatever changed in how a result is handled.
+3. `FlushBlocking` mirrors PostHog's `EventQueue.FlushCoroutine`, and `ReplayQueue.FlushBlocking`
+   its `ReplayQueue.FlushCoroutine`: read those methods in the new release and carry over whatever
+   changed in how a result is handled.
 4. Set the version to `NEW-dalak.1`, run `bin/test`, tag `vNEW-dalak.1`.
 5. Update this file if the list of touched files changed.
