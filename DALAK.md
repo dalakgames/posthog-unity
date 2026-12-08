@@ -43,7 +43,47 @@ twice. On WebGL, which has no threads, the background flush is the coroutine as 
 **Dropping it.** When PostHog's release no longer resends after a background kill, delete the
 new files and revert the three lines.
 
-### 2. The version
+### 2. The background flush reaches the network whatever else is in flight
+
+**The fault.** With change 1 alone, an event captured just before the app goes to the background
+could stay on the device until the next launch, or for ever if the player never came back. Three
+causes, each seen on phones (8 Dec 2026): a timer or threshold flush still waiting for its answer
+made the background flush skip ("already flushing"); a failed send earlier in the session set a
+retry pause that the background flush respected; and `Application Backgrounded` was captured
+after the flush had already taken its batch. A game that captures its own event on pause (after
+PostHog's lifecycle handler) had no way to ask for a send.
+
+**How it shows.** The last events of a session arriving at the next launch, hours or days late,
+or never: about one leave in 14 on Android before this change; after it, 15 of 15 on Android and 8 of 8 on
+iPhone.
+
+**The change.**
+- The background flush runs while a coroutine flush waits for its answer. The two never send the
+  same event: each takes its batch out of a shared in-flight set (`TakeBatch` / `ReleaseBatch`),
+  and the coroutine releases its batch when it ends.
+- The background flush ignores the retry pause.
+- A background flush asked for while one runs makes the running one go round again, so an event
+  captured meanwhile goes too.
+- `LifecycleHandler` captures `Application Backgrounded` before it starts the background flush.
+- `PostHog.FlushOnBackground()` is public: a game's own pause handler calls it after capturing its
+  last event.
+
+| File | What |
+|---|---|
+| `com.posthog.unity/Runtime/Core/BackgroundFlush.cs` | the in-flight set, the rerun, no retry pause |
+| `com.posthog.unity/Runtime/Core/EventQueue.cs` | `FlushCoroutine` takes and releases its batch through the in-flight set |
+| `com.posthog.unity/Runtime/Core/LifecycleHandler.cs` | `Application Backgrounded` before the flush |
+| `com.posthog.unity/Runtime/PostHogSDK.cs`, `com.posthog.unity/Runtime/PostHog.cs` | `FlushOnBackground()` |
+| `tests/PostHog.Unity.Tests/BackgroundFlushTests.cs` | its tests |
+
+**What it does not cover.** An app killed within about a second of going to the background (3 of
+3 delivered at 2 s, 1 of 3 at 0.3 s on Android; the rest arrive at the next launch). On iOS a
+background task around the flush would cover it.
+
+**Dropping it.** With change 1; `FlushOnBackground` is called by the Dolap SDK, so that call goes
+with it.
+
+### 3. The version
 
 `com.posthog.unity/package.json` and `com.posthog.unity/Runtime/Utilities/SdkInfo.Generated.cs`
 carry the `-dalak.N` version.
