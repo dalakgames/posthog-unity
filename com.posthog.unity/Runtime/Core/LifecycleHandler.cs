@@ -23,6 +23,12 @@ namespace PostHogUnity
         string _lastSeenVersion;
         string _lastSeenBuild;
         bool _wasBackgrounded;
+
+        // Dalak: Android raises both OnApplicationFocus and OnApplicationPause for one change
+        // (Home: focus lost, then paused; back: resumed, then focused), and each called the
+        // handler, so every Opened and Backgrounded was sent twice. A handler now runs only when
+        // the state changes. The app is in the foreground once Setup has sent its first Opened.
+        bool _inForeground;
         bool _isQuitting;
         bool _flushCompleted;
 
@@ -145,6 +151,11 @@ namespace PostHogUnity
 
         void HandleForeground()
         {
+            if (_inForeground)
+            {
+                return;
+            }
+            _inForeground = true;
             PostHogLogger.Debug("Application foregrounded");
             _onForeground?.Invoke();
 
@@ -158,6 +169,11 @@ namespace PostHogUnity
 
         void HandleBackground()
         {
+            if (!_inForeground)
+            {
+                return;
+            }
+            _inForeground = false;
             PostHogLogger.Debug("Application backgrounded");
             _wasBackgrounded = true;
 
@@ -203,6 +219,7 @@ namespace PostHogUnity
             {
                 CaptureApplicationOpened();
             }
+            _inForeground = true;
         }
 
         void CaptureApplicationInstalled()

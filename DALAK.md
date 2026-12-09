@@ -166,7 +166,31 @@ Touch's), and a game that sets Both reads the Input System.
 
 **Dropping it.** When PostHog's release reads the Input System itself, revert the two files.
 
-### 5. The version
+### 5. Opened and Backgrounded are sent once per change
+
+**The fault.** `LifecycleHandler` called `HandleForeground`/`HandleBackground` from both
+`OnApplicationFocus` and `OnApplicationPause`, and neither checked the app's state. Android raises
+both for one change (Home: focus lost, then paused; back: resumed, then focused), and at launch the
+first focus followed the Opened that `Setup` sends.
+
+**How it shows.** Every `Application Opened` and `Application Backgrounded` twice, 0.1 to 0.2 s
+apart (the game template's project, 9 Dec 2026: every background of the week doubled), and the
+background callbacks (session, replay pause, background flush) run twice. Unchanged upstream up to
+2 Dec 2026.
+
+**The change.** `_inForeground`, set after `Setup`'s Opened: `HandleForeground` runs only when it
+is false and `HandleBackground` only when it is true. A focus loss alone (the notification shade)
+still sends one Backgrounded and one Opened. Measured on the Dolap test app on Android (9 Dec 2026):
+three Home-and-back cycles sent one Installed, then Opened and Backgrounded once each, every
+background's batch sent.
+
+| File | What |
+|---|---|
+| `com.posthog.unity/Runtime/Core/LifecycleHandler.cs` | `_inForeground` and the two checks |
+
+**Dropping it.** When PostHog's release sends each once, revert the file.
+
+### 6. The version
 
 `com.posthog.unity/package.json` and `com.posthog.unity/Runtime/Utilities/SdkInfo.Generated.cs`
 carry the `-dalak.N` version.
