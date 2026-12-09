@@ -138,7 +138,35 @@ sends every `FlushAt` events, so a lower `FlushAt` loses less. Triggers set in a
 
 **Dropping it.** The Dolap SDK reads `IsSessionReplayRecording`; that call goes with it.
 
-### 4. The version
+### 4. Session replay reads taps from the Input System
+
+**The fault.** `SessionReplayIntegration.TrackInput` read taps with `UnityEngine.Input` every frame
+while recording. In a game whose Active Input Handling is the Input System only, every such call
+throws `InvalidOperationException`, which PostHog's exception capture sends as `$exception`.
+
+**How it shows.** About one `$exception` a second for the whole of a recorded session ("You are
+trying to read Input using the UnityEngine.Input class…", 197 in a 198 s session of the game
+template, 9 Dec 2026), and recordings with no taps (`click_count` and `active_seconds` 0).
+
+**The change.** With the Input System package installed and active (`POSTHOG_INPUT_SYSTEM`, a
+version define on `com.unity.inputsystem`, and Unity's `ENABLE_INPUT_SYSTEM`), taps come from
+Enhanced Touch's `Touch.activeTouches`; replay's `Start` enables Enhanced Touch and `Stop` disables
+it (both are counted, so a game's own use of it is kept). A game on the old input only keeps
+PostHog's code. The assembly references `Unity.InputSystem` by name, which a game without the
+package ignores. Measured on the same template after it (9 Dec 2026): 14 taps recorded, no
+`InvalidOperationException`; the Dolap test app (old input) compiles on the old path.
+
+| File | What |
+|---|---|
+| `com.posthog.unity/Runtime/PostHog.asmdef` | the `Unity.InputSystem` reference and the version define |
+| `com.posthog.unity/Runtime/SessionReplay/SessionReplayIntegration.cs` | `TrackInput`, Enhanced Touch in `Start` and `Stop` |
+
+**What it does not cover.** Mouse clicks in the editor on the Input System (touches only, Enhanced
+Touch's), and a game that sets Both reads the Input System.
+
+**Dropping it.** When PostHog's release reads the Input System itself, revert the two files.
+
+### 5. The version
 
 `com.posthog.unity/package.json` and `com.posthog.unity/Runtime/Utilities/SdkInfo.Generated.cs`
 carry the `-dalak.N` version.

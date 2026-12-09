@@ -3,6 +3,10 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using UnityEngine;
+#if POSTHOG_INPUT_SYSTEM && ENABLE_INPUT_SYSTEM
+using UnityEngine.InputSystem.EnhancedTouch;
+using InputTouchPhase = UnityEngine.InputSystem.TouchPhase;
+#endif
 
 namespace PostHogUnity.SessionReplay
 {
@@ -142,6 +146,11 @@ namespace PostHogUnity.SessionReplay
             _lastSessionId = _getSessionId();
 
             _replayQueue.Start(this);
+#if POSTHOG_INPUT_SYSTEM && ENABLE_INPUT_SYSTEM
+            // Dalak: taps come from Enhanced Touch on the Input System (TrackInput). Enable and
+            // Disable are counted, so a game that uses Enhanced Touch itself keeps it on.
+            EnhancedTouchSupport.Enable();
+#endif
             _networkTelemetry?.Start();
             _consoleLogCapture?.Start();
 
@@ -161,6 +170,9 @@ namespace PostHogUnity.SessionReplay
 
             _isRunning = false;
             StopCaptureLoop();
+#if POSTHOG_INPUT_SYSTEM && ENABLE_INPUT_SYSTEM
+            EnhancedTouchSupport.Disable();
+#endif
 
             _consoleLogCapture?.Stop();
             _networkTelemetry?.Stop();
@@ -456,8 +468,28 @@ namespace PostHogUnity.SessionReplay
             }
         }
 
+        // Dalak: a game set to the Input System reads its taps from Enhanced Touch. UnityEngine.Input
+        // throws InvalidOperationException there on every call, which PostHog's exception capture
+        // sends as $exception about once a second, and the recording shows no taps.
         void TrackInput()
         {
+#if POSTHOG_INPUT_SYSTEM && ENABLE_INPUT_SYSTEM
+            foreach (var touch in UnityEngine.InputSystem.EnhancedTouch.Touch.activeTouches)
+            {
+                switch (touch.phase)
+                {
+                    case InputTouchPhase.Began:
+                        RecordTouch(touch.screenPosition, TouchPhase.Began);
+                        break;
+                    case InputTouchPhase.Ended:
+                        RecordTouch(touch.screenPosition, TouchPhase.Ended);
+                        break;
+                    case InputTouchPhase.Canceled:
+                        RecordTouch(touch.screenPosition, TouchPhase.Canceled);
+                        break;
+                }
+            }
+#elif ENABLE_LEGACY_INPUT_MANAGER
             for (int i = 0; i < Input.touchCount; i++)
             {
                 var touch = Input.GetTouch(i);
@@ -479,6 +511,7 @@ namespace PostHogUnity.SessionReplay
             {
                 RecordTouch(Input.mousePosition, TouchPhase.Ended);
             }
+#endif
         }
 
         void OnDestroy()
